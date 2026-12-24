@@ -240,3 +240,65 @@ def test_dump_json_naive_datetime_error_type(backend: str) -> None:
 def test_dump_json_indent_override():
     """An explicit indent kwarg must override the JSON default instead of clashing."""
     assert dump({"a": 1}, "json", indent=False) == '{"a":1}'
+
+
+JSON_BACKENDS = ("orjson", "pydantic", "msgspec", "stdlib")
+
+
+def test_dump_json_field_types() -> None:
+    """All backends write the common field types of models and dataclasses, like pydantic does."""
+    import dataclasses
+    import datetime as dt
+    import enum
+    import pathlib
+
+    import pydantic
+
+    class Color(enum.Enum):
+        RED = "red"
+
+    class Model(pydantic.BaseModel):
+        path: pathlib.PurePosixPath = pathlib.PurePosixPath("/x")
+        tags: set[int] = {1}
+        secret: pydantic.SecretStr = pydantic.SecretStr("hunter2")
+        color: Color = Color.RED
+        day: dt.date = dt.date(2024, 1, 2)
+        when: dt.datetime = dt.datetime(2024, 1, 2, tzinfo=dt.UTC)
+
+    @dataclasses.dataclass
+    class Config:
+        path: pathlib.PurePosixPath
+        models: list[Model]
+
+    expected = {
+        "path": "/x",
+        "tags": [1],
+        "secret": "**********",
+        "color": "red",
+        "day": "2024-01-02",
+    }
+    for backend in JSON_BACKENDS:
+        data = json.loads(dump(Model(), "json", backend=backend))
+        assert data.pop("when").startswith("2024-01-02T00:00:00")
+        assert data == expected
+        nested = json.loads(
+            dump(Config(pathlib.PurePosixPath("y"), [Model()]), "json", backend=backend)
+        )
+        assert nested["path"] == "y"
+        assert nested["models"][0]["secret"] == "**********"
+
+
+def test_dump_json_keeps_datetime_options() -> None:
+    import datetime as dt
+
+    import pydantic
+
+    class Model(pydantic.BaseModel):
+        when: dt.datetime = dt.datetime(2024, 1, 2)
+
+    for backend in ("pydantic", "msgspec", "stdlib"):
+        with pytest.raises(DumpingError, match="Naive datetime"):
+            dump(Model(), "json", backend=backend)
+    for backend in JSON_BACKENDS:
+        text = json.loads(dump(Model(), "json", backend=backend, naive_utc=True))["when"]
+        assert dt.datetime.fromisoformat(text) == dt.datetime(2024, 1, 2, tzinfo=dt.UTC)
